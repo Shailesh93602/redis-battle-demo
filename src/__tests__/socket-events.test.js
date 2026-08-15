@@ -169,6 +169,10 @@ describe("Socket.io event handlers", () => {
         })(),
       ]);
 
+      // The broadcast c1 receives must reflect c2's join, not just c1's own.
+      expect(update.roomId).toBe(roomId);
+      expect(update.playerCount).toBeGreaterThanOrEqual(2);
+
       // playerCount should be ≥ 2 (exact value depends on test isolation order)
       expect(rooms.get(roomId).players.size).toBeGreaterThanOrEqual(2);
 
