@@ -27,3 +27,9 @@ npm-debug.log*
 
 # Quality audit artifact — kept local
 quality.md
+
+# Playwright
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/

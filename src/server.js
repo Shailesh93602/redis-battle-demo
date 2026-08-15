@@ -28,6 +28,7 @@ const { createClient } = require("ioredis");
 const { createAdapter } = require("@socket.io/redis-adapter");
 const Redlock = require("redlock").default ?? require("redlock");
 const promClient = require("prom-client");
+const { createTicker, makeRedisClock } = require("./tick");
 
 // ─── Metrics ─────────────────────────────────────────────────────────────────
 
@@ -73,10 +74,13 @@ const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 // Each instance gets a label so the demo UI can show which server handled a tick.
 const INSTANCE_ID = `server:${PORT}`;
 
-// Lock key — all instances race for this every TICK_INTERVAL ms.
-const TICK_LOCK_KEY = "battle:tick:lock";
+// Lock key prefix — the tick EPOCH is appended, so all instances racing inside
+// the same window compete for the same key regardless of their timer phase.
+const TICK_LOCK_KEY_PREFIX = "battle:tick:lock";
 const TICK_INTERVAL_MS = 2000; // how often a tick is attempted
-const LOCK_TTL_MS = 1500; // lock held for at most this long
+// TTL must be >= the interval: the winner holds the epoch for the whole window
+// and never releases it (see src/tick.js). 2x gives headroom; keys auto-expire.
+const LOCK_TTL_MS = TICK_INTERVAL_MS * 2;
 
 // ─── Redis clients ───────────────────────────────────────────────────────────
 // Socket.io adapter needs two separate clients: one for pub, one for sub.
@@ -202,34 +206,29 @@ io.on("connection", (socket) => {
 });
 
 // ─── Distributed tick (Redlock) ───────────────────────────────────────────────
-// Every TICK_INTERVAL_MS, each server instance tries to acquire a distributed
-// lock. Only the winner runs the tick logic — the others skip silently.
-// This prevents double-processing without a central coordinator.
+// Every TICK_INTERVAL_MS each instance tries to claim the current tick EPOCH.
+// Exactly one instance can win a given epoch; the others skip. See src/tick.js
+// for why the lock is keyed on the epoch and deliberately never released.
 
-async function tryTick() {
-  let lock;
-  try {
-    lock = await redlock.acquire([TICK_LOCK_KEY], LOCK_TTL_MS);
-    ticksAcquired.inc();
-  } catch {
-    // Another instance holds the lock — this is normal, not an error.
-    ticksSkipped.inc();
-    return;
-  }
+const ticker = createTicker({
+  redlock,
+  io,
+  instanceId: INSTANCE_ID,
+  now: makeRedisClock(pubClient), // one shared clock, so epochs agree
+  tickIntervalMs: TICK_INTERVAL_MS,
+  lockTtlMs: LOCK_TTL_MS,
+  lockKeyPrefix: TICK_LOCK_KEY_PREFIX,
+  onAcquire: () => ticksAcquired.inc(),
+  onSkip: () => ticksSkipped.inc(),
+  log: (msg) => console.log(msg),
+});
 
-  try {
-    // Only one instance reaches here per tick window.
-    const timestamp = new Date().toISOString();
-    console.log(`[${INSTANCE_ID}] ✓ tick lock acquired at ${timestamp}`);
-
-    // Broadcast the tick event to ALL connected clients across ALL instances.
-    io.emit("server_tick", { at: timestamp, by: INSTANCE_ID });
-  } finally {
-    await lock.release();
-  }
-}
-
-setInterval(tryTick, TICK_INTERVAL_MS);
+setInterval(() => {
+  ticker.tryTick().catch((err) => {
+    // Never let a tick failure become an unhandled rejection.
+    console.error(`[${INSTANCE_ID}] tick failed:`, err.message);
+  });
+}, TICK_INTERVAL_MS);
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 

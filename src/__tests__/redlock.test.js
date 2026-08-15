@@ -3,182 +3,252 @@
 /**
  * redlock.test.js
  *
- * Tests the distributed tick logic from server.js in isolation.
+ * Unit tests for the distributed tick, driving the REAL `createTicker` from
+ * src/tick.js with an injected mock Redlock.
  *
- * Constants mirrored from server.js:
- *   TICK_LOCK_KEY  = "battle:tick:lock"
- *   LOCK_TTL_MS    = 1500
+ * This file used to define its own copy of `tryTick` inside the test and
+ * assert against that copy — so it stayed green no matter what src/server.js
+ * did, and it happily encoded the two properties that turned out to be the
+ * bug ("lock TTL is less than TICK_INTERVAL_MS" and "lock is released after
+ * emitting"). Both are now inverted, and the assertions run against the
+ * shipped code.
  *
- * The tryTick function is replicated here with injected dependencies (mockRedlock,
- * mockIo) so we can test every code path without touching Redis or a real server.
+ * See tick-race.integration.test.js for the same guarantee proven against a
+ * real Redis with genuinely separate instances.
  */
 
-// ─── Constants (mirrored from server.js) ─────────────────────────────────────
+const { createTicker, makeRedisClock } = require("../tick");
 
-const TICK_LOCK_KEY = "battle:tick:lock";
-const LOCK_TTL_MS = 1500;
+const TICK_INTERVAL_MS = 2000;
 const INSTANCE_ID = "server:3001";
 
-// ─── Factory: build a tryTick function with injected dependencies ─────────────
+function setup({ acquireFails = false } = {}) {
+  const emitted = [];
+  const acquire = jest.fn(() =>
+    acquireFails
+      ? Promise.reject(new Error("Lock held by another instance"))
+      : Promise.resolve({ release: jest.fn() }),
+  );
 
-function makeTryTick({ redlock, io }) {
-  return async function tryTick() {
-    let lock;
-    try {
-      lock = await redlock.acquire([TICK_LOCK_KEY], LOCK_TTL_MS);
-    } catch {
-      // Another instance holds the lock — skip this tick.
-      return;
-    }
+  let acquiredCount = 0;
+  let skippedCount = 0;
 
-    try {
-      const timestamp = new Date().toISOString();
-      io.emit("server_tick", { at: timestamp, by: INSTANCE_ID });
-    } finally {
-      await lock.release();
-    }
+  const ticker = createTicker({
+    redlock: { acquire },
+    io: { emit: (event, data) => emitted.push({ event, data }) },
+    instanceId: INSTANCE_ID,
+    now: () => 1_700_000_000_000,
+    tickIntervalMs: TICK_INTERVAL_MS,
+    onAcquire: () => (acquiredCount += 1),
+    onSkip: () => (skippedCount += 1),
+  });
+
+  return {
+    ticker,
+    acquire,
+    emitted,
+    counts: () => ({ acquired: acquiredCount, skipped: skippedCount }),
   };
 }
 
-// ─── Test suite ───────────────────────────────────────────────────────────────
-
-describe("Distributed tick logic (tryTick)", () => {
-  let mockLock;
-  let mockRedlock;
-  let mockIo;
-  let emittedEvents;
-  let tryTick;
-
-  beforeEach(() => {
-    emittedEvents = [];
-    mockLock = {
-      release: jest.fn().mockResolvedValue(undefined),
-    };
-    mockRedlock = {
-      acquire: jest.fn(),
-    };
-    mockIo = {
-      emit: jest.fn((event, data) => {
-        emittedEvents.push({ event, data });
-      }),
-    };
-    tryTick = makeTryTick({ redlock: mockRedlock, io: mockIo });
+describe("Distributed tick — lock acquired", () => {
+  test("emits server_tick", async () => {
+    const { ticker, emitted } = setup();
+    await ticker.tryTick();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].event).toBe("server_tick");
   });
 
-  // ─── Lock acquisition success path ─────────────────────────────────────────
-
-  test("emits server_tick when lock is acquired", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    expect(emittedEvents).toHaveLength(1);
-    expect(emittedEvents[0].event).toBe("server_tick");
-  });
-
-  test("server_tick payload contains 'at' (ISO timestamp) and 'by' (instance id)", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    const { data } = emittedEvents[0];
+  test("payload carries at (ISO), by (instance id) and epoch", async () => {
+    const { ticker, emitted } = setup();
+    await ticker.tryTick();
+    const { data } = emitted[0];
     expect(data.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     expect(data.by).toBe(INSTANCE_ID);
+    expect(typeof data.epoch).toBe("number");
   });
 
-  test("lock is released after emitting server_tick", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    expect(mockLock.release).toHaveBeenCalledTimes(1);
+  test("increments the acquired counter", async () => {
+    const { ticker, counts } = setup();
+    await ticker.tryTick();
+    expect(counts()).toEqual({ acquired: 1, skipped: 0 });
   });
 
-  test("lock is released even if io.emit throws (finally block guarantees release)", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    mockIo.emit.mockImplementationOnce(() => {
-      throw new Error("io.emit failed");
+  test("returns { acquired: true, epoch }", async () => {
+    const { ticker } = setup();
+    await expect(ticker.tryTick()).resolves.toEqual({
+      acquired: true,
+      epoch: expect.any(Number),
+    });
+  });
+});
+
+describe("Distributed tick — lock NOT acquired", () => {
+  test("does not emit server_tick", async () => {
+    const { ticker, emitted } = setup({ acquireFails: true });
+    await ticker.tryTick();
+    expect(emitted).toHaveLength(0);
+  });
+
+  test("resolves rather than throwing — a lost race is not an error", async () => {
+    const { ticker } = setup({ acquireFails: true });
+    await expect(ticker.tryTick()).resolves.toEqual({
+      acquired: false,
+      epoch: expect.any(Number),
+    });
+  });
+
+  test("increments the skipped counter only", async () => {
+    const { ticker, counts } = setup({ acquireFails: true });
+    await ticker.tryTick();
+    expect(counts()).toEqual({ acquired: 0, skipped: 1 });
+  });
+});
+
+describe("Lock key and TTL", () => {
+  test("the lock key is namespaced per EPOCH, not a single fixed key", async () => {
+    // The core of the fix. A fixed key + immediate release only excludes
+    // simultaneous attempts; keying on the window is what makes "one tick per
+    // interval" true for instances whose timers are out of phase.
+    const { ticker, acquire } = setup();
+    await ticker.tryTick();
+
+    const [keys] = acquire.mock.calls[0];
+    expect(keys[0]).toMatch(/^battle:tick:lock:\d+$/);
+  });
+
+  test("lock TTL is at least the tick interval (NOT less)", async () => {
+    // Inverted on purpose. The old assertion demanded a TTL *below* the
+    // interval, which is exactly what let a second instance claim the same
+    // window after the first released.
+    const { ticker, acquire } = setup();
+    await ticker.tryTick();
+
+    const ttl = acquire.mock.calls[0][1];
+    expect(ttl).toBeGreaterThanOrEqual(TICK_INTERVAL_MS);
+  });
+
+  test("the lock is never released — releasing would re-open the epoch", async () => {
+    const release = jest.fn();
+    const ticker = createTicker({
+      redlock: { acquire: jest.fn().mockResolvedValue({ release }) },
+      io: { emit: () => {} },
+      instanceId: INSTANCE_ID,
+      now: () => 1_700_000_000_000,
+      tickIntervalMs: TICK_INTERVAL_MS,
     });
 
-    // The tryTick try/finally propagates the error but still releases the lock.
-    await expect(tryTick()).rejects.toThrow("io.emit failed");
-    expect(mockLock.release).toHaveBeenCalledTimes(1);
+    await ticker.tryTick();
+
+    expect(release).not.toHaveBeenCalled();
   });
 
-  // ─── Lock acquisition failure path ─────────────────────────────────────────
-
-  test("does NOT emit server_tick when lock acquisition fails", async () => {
-    mockRedlock.acquire.mockRejectedValue(
-      new Error("Lock held by another instance"),
-    );
-    await tryTick();
-    expect(emittedEvents).toHaveLength(0);
+  test("construction fails fast if the TTL is shorter than the interval", () => {
+    expect(() =>
+      createTicker({
+        redlock: { acquire: jest.fn() },
+        io: { emit: () => {} },
+        instanceId: INSTANCE_ID,
+        tickIntervalMs: 2000,
+        lockTtlMs: 1500,
+      }),
+    ).toThrow(/must be >= tickIntervalMs/);
   });
 
-  test("does not call lock.release when lock was never acquired", async () => {
-    mockRedlock.acquire.mockRejectedValue(new Error("ExecutionError"));
-    await tryTick();
-    expect(mockLock.release).not.toHaveBeenCalled();
+  test("acquire is called exactly once per tryTick", async () => {
+    const { ticker, acquire } = setup();
+    await ticker.tryTick();
+    expect(acquire).toHaveBeenCalledTimes(1);
   });
+});
 
-  test("resolves without throwing when lock acquisition fails", async () => {
-    mockRedlock.acquire.mockRejectedValue(
-      new Error("Lock held by another instance"),
-    );
-    await expect(tryTick()).resolves.toBeUndefined();
-  });
-
-  // ─── Lock key and TTL ────────────────────────────────────────────────────────
-
-  test("acquires lock with the correct key array", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    expect(mockRedlock.acquire).toHaveBeenCalledWith(
-      [TICK_LOCK_KEY],
-      expect.any(Number),
+describe("Epoch arithmetic", () => {
+  test("timestamps inside one interval map to the same epoch", () => {
+    const { ticker } = setup();
+    const base = 1_700_000_000_000;
+    expect(ticker.epochFor(base)).toBe(ticker.epochFor(base + 1));
+    expect(ticker.epochFor(base)).toBe(
+      ticker.epochFor(base + TICK_INTERVAL_MS - 1),
     );
   });
 
-  test("lock key contains 'tick' to identify its purpose", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    const [keys] = mockRedlock.acquire.mock.calls[0];
-    expect(keys[0]).toContain("tick");
+  test("crossing the interval boundary advances the epoch by one", () => {
+    const { ticker } = setup();
+    const base = 1_700_000_000_000;
+    expect(ticker.epochFor(base + TICK_INTERVAL_MS)).toBe(
+      ticker.epochFor(base) + 1,
+    );
   });
 
-  test("lock TTL is a positive number less than TICK_INTERVAL_MS (2000ms)", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    const ttl = mockRedlock.acquire.mock.calls[0][1];
-    expect(ttl).toBeGreaterThan(0);
-    expect(ttl).toBeLessThan(2000); // must be shorter than the tick interval
+  test("two instances given the same clock compute the same epoch", () => {
+    const a = setup().ticker;
+    const b = setup().ticker;
+    const t = 1_700_000_123_456;
+    expect(a.epochFor(t)).toBe(b.epochFor(t));
+  });
+});
+
+describe("makeRedisClock", () => {
+  test("converts a Redis TIME reply to milliseconds", async () => {
+    const now = makeRedisClock({
+      time: jest.fn().mockResolvedValue(["1700000000", "500000"]),
+    });
+    await expect(now()).resolves.toBe(1_700_000_000_500);
   });
 
-  test("acquire is called exactly once per tryTick invocation", async () => {
-    mockRedlock.acquire.mockResolvedValue(mockLock);
-    await tryTick();
-    expect(mockRedlock.acquire).toHaveBeenCalledTimes(1);
+  test("falls back to local time when Redis TIME fails", async () => {
+    const now = makeRedisClock({
+      time: jest.fn().mockRejectedValue(new Error("connection lost")),
+    });
+    const before = Date.now();
+    const value = await now();
+    expect(value).toBeGreaterThanOrEqual(before);
+  });
+});
+
+describe("Sequential ticks", () => {
+  test("consecutive epochs each produce one tick", async () => {
+    let clock = 1_700_000_000_000;
+    const emitted = [];
+    const ticker = createTicker({
+      redlock: { acquire: jest.fn().mockResolvedValue({ release: jest.fn() }) },
+      io: { emit: (event, data) => emitted.push({ event, data }) },
+      instanceId: INSTANCE_ID,
+      now: () => clock,
+      tickIntervalMs: TICK_INTERVAL_MS,
+    });
+
+    await ticker.tryTick();
+    clock += TICK_INTERVAL_MS;
+    await ticker.tryTick();
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].data.epoch).toBe(emitted[0].data.epoch + 1);
   });
 
-  // ─── Idempotency / multiple calls ────────────────────────────────────────────
+  test("alternating win/lose only emits on the wins", async () => {
+    let clock = 1_700_000_000_000;
+    const emitted = [];
+    const acquire = jest
+      .fn()
+      .mockResolvedValueOnce({ release: jest.fn() })
+      .mockRejectedValueOnce(new Error("held"))
+      .mockResolvedValueOnce({ release: jest.fn() });
 
-  test("two sequential ticks both emit server_tick when lock is always available", async () => {
-    mockRedlock.acquire
-      .mockResolvedValueOnce(mockLock)
-      .mockResolvedValueOnce(mockLock);
+    const ticker = createTicker({
+      redlock: { acquire },
+      io: { emit: (event, data) => emitted.push({ event, data }) },
+      instanceId: INSTANCE_ID,
+      now: () => clock,
+      tickIntervalMs: TICK_INTERVAL_MS,
+    });
 
-    await tryTick();
-    await tryTick();
+    await ticker.tryTick();
+    clock += TICK_INTERVAL_MS;
+    await ticker.tryTick();
+    clock += TICK_INTERVAL_MS;
+    await ticker.tryTick();
 
-    expect(emittedEvents).toHaveLength(2);
-    expect(emittedEvents[0].event).toBe("server_tick");
-    expect(emittedEvents[1].event).toBe("server_tick");
-  });
-
-  test("alternating lock available/unavailable: only emits on available ticks", async () => {
-    mockRedlock.acquire
-      .mockResolvedValueOnce(mockLock) // tick 1: lock available
-      .mockRejectedValueOnce(new Error("held")) // tick 2: lock held
-      .mockResolvedValueOnce(mockLock); // tick 3: lock available
-
-    await tryTick();
-    await tryTick();
-    await tryTick();
-
-    expect(emittedEvents).toHaveLength(2);
+    expect(emitted).toHaveLength(2);
   });
 });
